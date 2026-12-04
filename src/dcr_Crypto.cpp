@@ -2,6 +2,7 @@
 #include <dcr_Logger.h>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 #undef LOG_TAG
 #define LOG_TAG "CRYPTO"
@@ -14,14 +15,27 @@ namespace Crypto
   static const char *g_privateKeyPem = nullptr;
   static const char *g_personalization = nullptr;
 
+#if MBEDTLS_VERSION_MAJOR < 4
   static mbedtls_entropy_context cryptoEntropy;
   static mbedtls_ctr_drbg_context cryptoCtrDrbg;
+#endif
   static mbedtls_pk_context cryptoPublicKey;
   static mbedtls_pk_context cryptoPrivateKey;
   static bool publicKeyLoaded = false;
   static bool privateKeyLoaded = false;
 
   static constexpr size_t SHA256_HASH_LEN = 32;
+
+  static std::recursive_mutex &cryptoMutex()
+  {
+    static std::recursive_mutex mutex;
+    return mutex;
+  }
+
+  static size_t keyBytes(const mbedtls_pk_context *pk)
+  {
+    return (mbedtls_pk_get_bitlen(pk) + 7) / 8;
+  }
   static bool hasText(const char *value)
   {
     return value && value[0] != '\0';
@@ -35,8 +49,12 @@ namespace Crypto
 
   static void logMbedtlsError(const char *action, int rc)
   {
+#if MBEDTLS_VERSION_MAJOR >= 4
+    debugE("%s failed: %d (-0x%x)", action, rc, -rc);
+#else
     debugE("%s failed: %d (-0x%x): %s",
            action, rc, -rc, mbedtls_high_level_strerr(rc));
+#endif
   }
 
   static bool validateInputBuffer(const char *operation,
@@ -93,8 +111,10 @@ namespace Crypto
     publicKeyLoaded = false;
     privateKeyLoaded = false;
 
+#if MBEDTLS_VERSION_MAJOR < 4
     mbedtls_ctr_drbg_free(&cryptoCtrDrbg);
     mbedtls_entropy_free(&cryptoEntropy);
+#endif
   }
 
   // Tear down mbedtls contexts when present (no warning — used after each op).
@@ -170,6 +190,34 @@ namespace Crypto
     return true;
   }
 
+#if MBEDTLS_VERSION_MAJOR >= 4
+  // mbedtls 4 has no pk_encrypt/pk_decrypt; RSA PKCS#1 v1.5 goes through a transient PSA key.
+  static int rsaCrypt(mbedtls_pk_context *pk, psa_key_usage_t usage,
+                      const unsigned char *input, size_t inputLen,
+                      unsigned char *output, size_t outputSize, size_t *outputLen)
+  {
+    psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+    int rc = mbedtls_pk_get_psa_attributes(pk, usage, &attributes);
+    if (rc != 0)
+      return rc;
+    psa_set_key_algorithm(&attributes, PSA_ALG_RSA_PKCS1V15_CRYPT);
+
+    mbedtls_svc_key_id_t key = MBEDTLS_SVC_KEY_ID_INIT;
+    rc = mbedtls_pk_import_into_psa(pk, &attributes, &key);
+    psa_reset_key_attributes(&attributes);
+    if (rc != 0)
+      return rc;
+
+    const psa_status_t status = usage == PSA_KEY_USAGE_ENCRYPT
+                                    ? psa_asymmetric_encrypt(key, PSA_ALG_RSA_PKCS1V15_CRYPT, input, inputLen,
+                                                             nullptr, 0, output, outputSize, outputLen)
+                                    : psa_asymmetric_decrypt(key, PSA_ALG_RSA_PKCS1V15_CRYPT, input, inputLen,
+                                                             nullptr, 0, output, outputSize, outputLen);
+    psa_destroy_key(key);
+    return status == PSA_SUCCESS ? 0 : static_cast<int>(status);
+  }
+#endif
+
   static bool encryptWithPublicKey(const char *operation,
                                    const unsigned char *data,
                                    size_t dataLen,
@@ -181,7 +229,7 @@ namespace Crypto
     if (!pk)
       return false;
 
-    const size_t requiredLen = mbedtls_pk_get_len(pk);
+    const size_t requiredLen = keyBytes(pk);
     if (bufferSize < requiredLen)
     {
       *encryptedDataLen = requiredLen;
@@ -191,6 +239,10 @@ namespace Crypto
       return false;
     }
 
+#if MBEDTLS_VERSION_MAJOR >= 4
+    const int rc = rsaCrypt(pk, PSA_KEY_USAGE_ENCRYPT, data, dataLen,
+                            encryptedData, bufferSize, encryptedDataLen);
+#else
     const int rc = mbedtls_pk_encrypt(pk,
                                       data,
                                       dataLen,
@@ -199,6 +251,7 @@ namespace Crypto
                                       bufferSize,
                                       mbedtls_ctr_drbg_random,
                                       &cryptoCtrDrbg);
+#endif
     if (rc != 0)
     {
       logMbedtlsError(operation, rc);
@@ -211,6 +264,7 @@ namespace Crypto
 
   bool init()
   {
+    std::lock_guard<std::recursive_mutex> lock(cryptoMutex());
     if (initialized)
       return true;
 
@@ -226,6 +280,18 @@ namespace Crypto
       return false;
     }
 
+#if MBEDTLS_VERSION_MAJOR >= 4
+    // Personalization is unused: PSA owns the RNG.
+    if (psa_crypto_init() != PSA_SUCCESS)
+    {
+      debugE("init: psa_crypto_init failed.");
+      return false;
+    }
+
+    mbedtls_pk_init(&cryptoPublicKey);
+    mbedtls_pk_init(&cryptoPrivateKey);
+    int rc = 0;
+#else
     mbedtls_entropy_init(&cryptoEntropy);
     mbedtls_ctr_drbg_init(&cryptoCtrDrbg);
     mbedtls_pk_init(&cryptoPublicKey);
@@ -242,6 +308,7 @@ namespace Crypto
       freePersistentState();
       return false;
     }
+#endif
 
     rc = mbedtls_pk_parse_public_key(&cryptoPublicKey,
                                      reinterpret_cast<const unsigned char *>(g_publicKeyPem),
@@ -277,6 +344,7 @@ namespace Crypto
 
   bool deinit()
   {
+    std::lock_guard<std::recursive_mutex> lock(cryptoMutex());
     if (!initialized)
     {
       debugW("Crypto not initialised.");
@@ -290,6 +358,7 @@ namespace Crypto
 
   bool setKeys(const char *publicKeyPem, const char *privateKeyPem)
   {
+    std::lock_guard<std::recursive_mutex> lock(cryptoMutex());
     if (initialized)
     {
       debugE("setKeys: call deinit() before changing keys.");
@@ -309,6 +378,7 @@ namespace Crypto
 
   bool setPersonalization(const char *personalization)
   {
+    std::lock_guard<std::recursive_mutex> lock(cryptoMutex());
     if (initialized)
     {
       debugE("setPersonalization: call deinit() before changing personalization.");
@@ -342,6 +412,7 @@ namespace Crypto
       return false;
     }
 
+    std::lock_guard<std::recursive_mutex> lock(cryptoMutex());
     SessionScope session;
     if (!session.ok)
     {
@@ -372,6 +443,7 @@ namespace Crypto
     if (!requirePrivateKey("decrypt"))
       return false;
 
+    std::lock_guard<std::recursive_mutex> lock(cryptoMutex());
     SessionScope session;
     if (!session.ok)
     {
@@ -383,7 +455,7 @@ namespace Crypto
     if (!pk)
       return false;
 
-    const size_t keyLen = mbedtls_pk_get_len(pk);
+    const size_t keyLen = keyBytes(pk);
     if (encryptedDataLen != keyLen)
     {
       debugE("decrypt: ciphertext length must match RSA key size (%lu bytes).",
@@ -399,6 +471,10 @@ namespace Crypto
     }
 
     size_t plaintextLen = 0;
+#if MBEDTLS_VERSION_MAJOR >= 4
+    const int rc = rsaCrypt(pk, PSA_KEY_USAGE_DECRYPT, encryptedData, encryptedDataLen,
+                            plaintext.get(), keyLen, &plaintextLen);
+#else
     const int rc = mbedtls_pk_decrypt(pk,
                                       encryptedData,
                                       encryptedDataLen,
@@ -407,6 +483,7 @@ namespace Crypto
                                       keyLen,
                                       mbedtls_ctr_drbg_random,
                                       &cryptoCtrDrbg);
+#endif
     if (rc != 0)
     {
       logMbedtlsError("decrypt", rc);
@@ -455,6 +532,7 @@ namespace Crypto
     if (!requirePrivateKey("sign"))
       return false;
 
+    std::lock_guard<std::recursive_mutex> lock(cryptoMutex());
     SessionScope session;
     if (!session.ok)
     {
@@ -466,7 +544,7 @@ namespace Crypto
     if (!pk)
       return false;
 
-    const size_t requiredLen = mbedtls_pk_get_len(pk);
+    const size_t requiredLen = keyBytes(pk);
     if (signatureCapacity < requiredLen)
     {
       *signatureLen = requiredLen;
@@ -487,9 +565,14 @@ namespace Crypto
                                    hash,
                                    SHA256_HASH_LEN,
                                    signature,
+#if MBEDTLS_VERSION_MAJOR >= 4
+                                   signatureCapacity,
+                                   &actualLen);
+#else
                                    &actualLen,
                                    mbedtls_ctr_drbg_random,
                                    &cryptoCtrDrbg);
+#endif
     if (rc != 0)
     {
       logMbedtlsError("sign", rc);
@@ -511,6 +594,7 @@ namespace Crypto
       return false;
     }
 
+    std::lock_guard<std::recursive_mutex> lock(cryptoMutex());
     SessionScope session;
     if (!session.ok)
     {
