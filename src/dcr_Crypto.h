@@ -1,13 +1,19 @@
 #pragma once
 
-#include <mbedtls/rsa.h>
+#include <mbedtls/version.h>
 #include <mbedtls/pk.h>
-#include <mbedtls/entropy.h>
 #include <mbedtls/base64.h>
+#include <mbedtls/md.h> // For hashing
+#if MBEDTLS_VERSION_MAJOR >= 4
+#include <psa/crypto.h>
+#else
+#include <mbedtls/rsa.h>
+#include <mbedtls/entropy.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/error.h>
-#include <mbedtls/md.h> // For hashing
+#endif
 
+// All functions are thread-safe; they share one key/RNG session.
 namespace Crypto
 {
 
